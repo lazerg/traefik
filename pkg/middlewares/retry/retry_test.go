@@ -358,6 +358,72 @@ func TestRetryContextDone(t *testing.T) {
 	}
 }
 
+// TestRetryContextDoneDuringBackoff covers the context ending after an
+// attempt's retriable response was suppressed, while waiting in the
+// back-off for the next attempt: no attempt writes a response, so the
+// middleware must write the proxy error response itself.
+func TestRetryContextDoneDuringBackoff(t *testing.T) {
+	testCases := []struct {
+		desc           string
+		deadline       bool
+		wantStatusCode int
+		wantRetries    int
+	}{
+		{
+			desc:           "canceled during back-off",
+			wantStatusCode: proxyhttputil.StatusClientClosedRequest,
+		},
+		{
+			desc:           "deadline exceeded during back-off",
+			deadline:       true,
+			wantStatusCode: http.StatusGatewayTimeout,
+			wantRetries:    1,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			t.Parallel()
+
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if test.deadline {
+				ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+			} else {
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			t.Cleanup(cancel)
+
+			var callCount int
+			next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+				callCount++
+
+				// The context is still live here, so this retriable
+				// response is suppressed for the next attempt.
+				rw.WriteHeader(http.StatusServiceUnavailable)
+
+				if !test.deadline {
+					// The client goes away before the next attempt,
+					// while the middleware waits in the back-off.
+					cancel()
+				}
+			})
+
+			retryListener := &countingRetryListener{}
+			config := dynamic.Retry{Attempts: 3, Status: []string{"503"}, InitialInterval: ptypes.Duration(time.Minute)}
+			retry, err := New(t.Context(), WrapHandler(next), config, retryListener, "traefikTest")
+			require.NoError(t, err)
+
+			recorder := httptest.NewRecorder()
+			retry.ServeHTTP(recorder, testhelpers.MustNewRequest(http.MethodGet, "http://test", http.NoBody).WithContext(ctx))
+
+			assert.Equal(t, test.wantStatusCode, recorder.Code)
+			assert.Equal(t, 1, callCount)
+			assert.Equal(t, test.wantRetries, retryListener.timesCalled)
+		})
+	}
+}
+
 func TestRetryWithFlush(t *testing.T) {
 	next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		rw.WriteHeader(http.StatusOK)
