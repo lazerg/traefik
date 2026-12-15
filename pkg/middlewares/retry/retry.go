@@ -189,6 +189,7 @@ func (r *retry) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	tracer := tracing.TracerFromContext(initialCtx)
 
 	var currentSpan trace.Span
+	var responseWritten, responseHijacked bool
 	operation := func() error {
 		if tracer != nil && observability.DetailedTracingEnabled(req.Context()) {
 			if currentSpan != nil {
@@ -227,6 +228,9 @@ func (r *retry) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 		r.next.ServeHTTP(retryResponseWriter, retryReq)
 
+		responseWritten = retryResponseWriter.written
+		responseHijacked = retryResponseWriter.hijacked
+
 		// End the operation as soon as the client received something
 		// or when the request is hijacked.
 		if retryResponseWriter.written || retryResponseWriter.hijacked {
@@ -249,6 +253,29 @@ func (r *retry) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	err := backoff.RetryNotify(operation, backOff, notify)
 	if err != nil {
 		logger.Debug().Err(err).Msg("Final retry attempt failed")
+
+		// The context can be done after an attempt's response was suppressed
+		// for a retry, while waiting for the next attempt in the back-off.
+		// The back-off then stops before any attempt writes a response, so
+		// write the proxy error response here instead of returning silently,
+		// which would leave a wrapping buffering middleware with status 0.
+		if !responseWritten && !responseHijacked {
+			// Match the status the proxy writes for a done context:
+			// 499 for a canceled request, 504 for a deadline.
+			statusCode := http.StatusInternalServerError
+			statusText := http.StatusText(statusCode)
+			switch {
+			case errors.Is(initialCtx.Err(), context.Canceled):
+				statusCode = 499
+				statusText = "Client Closed Request"
+			case errors.Is(initialCtx.Err(), context.DeadlineExceeded):
+				statusCode = http.StatusGatewayTimeout
+				statusText = http.StatusText(statusCode)
+			}
+
+			rw.WriteHeader(statusCode)
+			_, _ = rw.Write([]byte(statusText))
+		}
 	}
 
 	if currentSpan != nil {
